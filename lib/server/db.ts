@@ -16,11 +16,15 @@ function db() {
   return (ready ??= (async () => {
     const env = process.env;
     // Names used by the Turso integration and by hand-made setups.
-    const url = env.TURSO_DATABASE_URL || env.TURSO_URL || env.LIBSQL_URL || (/^libsql:/.test(env.DATABASE_URL ?? "") ? env.DATABASE_URL : undefined);
-    const authToken = env.TURSO_AUTH_TOKEN || env.TURSO_TOKEN || env.LIBSQL_AUTH_TOKEN || env.DATABASE_AUTH_TOKEN;
+    // Pasted values often carry spaces or quotes.
+    const clean = (v?: string) => v?.trim().replace(/^["']+|["']+$/g, "").trim() || undefined;
+    const isUrl = (v?: string) => !!v && /^(libsql|https?|wss?):\/\//.test(v);
+    let url = clean(env.TURSO_DATABASE_URL || env.TURSO_URL || env.LIBSQL_URL || (/^libsql:/.test(env.DATABASE_URL ?? "") ? env.DATABASE_URL : undefined));
+    let authToken = clean(env.TURSO_AUTH_TOKEN || env.TURSO_TOKEN || env.LIBSQL_AUTH_TOKEN || env.DATABASE_AUTH_TOKEN);
+    if (!isUrl(url) && isUrl(authToken)) [url, authToken] = [authToken, url]; // the two values were swapped
     if (!url && env.VERCEL) throw new Error("No database is connected. Add Turso to this Vercel project and set TURSO_DATABASE_URL and TURSO_AUTH_TOKEN.");
     // Checked here so a misplaced token is never echoed back in an error message.
-    if (url && !/^(libsql|https?|wss?):\/\//.test(url)) throw new Error("TURSO_DATABASE_URL must start with libsql:// (is the token in the URL field?)");
+    if (url && !isUrl(url)) throw new Error("TURSO_DATABASE_URL must start with libsql:// (is the token in the URL field?)");
     if (!url) mkdirSync("data", { recursive: true });
     const c = createClient(url ? { url, authToken } : { url: "file:data/tendly.db" });
     await c.batch([
