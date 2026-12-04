@@ -14,9 +14,13 @@ export type EventRow = { id: number; rule_id: number; at: number; kind: "paid" |
 let ready: Promise<Client> | undefined;
 function db() {
   return (ready ??= (async () => {
-    const url = process.env.TURSO_DATABASE_URL;
+    const env = process.env;
+    // Names used by the Turso integration and by hand-made setups.
+    const url = env.TURSO_DATABASE_URL || env.TURSO_URL || env.LIBSQL_URL || (/^libsql:/.test(env.DATABASE_URL ?? "") ? env.DATABASE_URL : undefined);
+    const authToken = env.TURSO_AUTH_TOKEN || env.TURSO_TOKEN || env.LIBSQL_AUTH_TOKEN || env.DATABASE_AUTH_TOKEN;
+    if (!url && env.VERCEL) throw new Error("No database is connected. Add Turso to this Vercel project and set TURSO_DATABASE_URL and TURSO_AUTH_TOKEN.");
     if (!url) mkdirSync("data", { recursive: true });
-    const c = createClient(url ? { url, authToken: process.env.TURSO_AUTH_TOKEN } : { url: "file:data/tendly.db" });
+    const c = createClient(url ? { url, authToken } : { url: "file:data/tendly.db" });
     await c.batch([
       "CREATE TABLE IF NOT EXISTS agents (id TEXT PRIMARY KEY, parent TEXT, address TEXT)",
       "CREATE TABLE IF NOT EXISTS passkeys (id TEXT PRIMARY KEY, public_key TEXT)",
@@ -25,7 +29,7 @@ function db() {
       "CREATE TABLE IF NOT EXISTS events (id INTEGER PRIMARY KEY, rule_id INTEGER, at INTEGER, kind TEXT, text TEXT, tx TEXT)",
     ], "write");
     return c;
-  })());
+  })().catch((e) => { ready = undefined; throw e; })); // a failed connection is retried on the next request
 }
 
 /** Rows as plain objects. */
