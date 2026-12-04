@@ -3,7 +3,7 @@ import type { Call } from "@altananetwork/sdk";
 import { createPublicClient, encodeFunctionData, erc20Abi, formatUnits, http } from "viem";
 import { tendlyAbi } from "../abi.ts";
 import { APP_CODES, CHAIN, FEE_TOKENS, NETWORK, RPC_URL, TENDLY, tokenByAddress } from "../config.ts";
-import { db, decrypt, logEvent } from "./db.ts";
+import { all, decrypt, get, logEvent, run } from "./db.ts";
 import type { AllowanceRow, KeyRow } from "./db.ts";
 
 export const publicClient = createPublicClient({ chain: CHAIN, transport: http(RPC_URL) });
@@ -16,9 +16,9 @@ export function contract() {
 export const getRule = (id: number) =>
   publicClient.readContract({ address: contract(), abi: tendlyAbi, functionName: "getRule", args: [BigInt(id)] });
 
-function loadSession(row: AllowanceRow) {
+async function loadSession(row: AllowanceRow) {
   const stored = JSON.parse(row.session);
-  const key = db().prepare("SELECT * FROM session_keys WHERE public_key = ?").get(stored.publicKey) as KeyRow | undefined;
+  const key = await get<KeyRow>("SELECT * FROM session_keys WHERE public_key = ?", stored.publicKey);
   if (!key) throw new Error("Session key not found");
   return deserializeSession(stored, signerFromPrivateKey(decrypt(key.enc_key)));
 }
@@ -26,7 +26,7 @@ function loadSession(row: AllowanceRow) {
 /** Runs a call with the session key. The limits are onchain; nothing is pre-checked here. */
 async function asAgent(row: AllowanceRow, call: Call): Promise<{ ok: boolean; tx?: string; reason?: string }> {
   try {
-    const r = await altana.execute({ session: loadSession(row), calls: [call], feeToken: FEE_TOKENS });
+    const r = await altana.execute({ session: await loadSession(row), calls: [call], feeToken: FEE_TOKENS });
     return r.status === "CONFIRMED"
       ? { ok: true, tx: r.transactionHash }
       : { ok: false, tx: r.transactionHash, reason: `${r.status}${r.statusCode ? ` (code ${r.statusCode})` : ""}` };
@@ -62,8 +62,8 @@ async function shortfall(row: AllowanceRow, rule: Awaited<ReturnType<typeof getR
         ? `Waiting: Tendly's spending approval for ${token?.symbol ?? "this token"} has run out. Stop this allowance and set it up again.`
         : null;
   if (!text) return false;
-  const last = db().prepare("SELECT kind, at FROM events WHERE rule_id = ? ORDER BY id DESC LIMIT 1").get(row.rule_id) as { kind: string; at: number } | undefined;
-  if (!(last?.kind === "waiting" && last.at >= Number(rule.nextDue) * 1000)) logEvent(row.rule_id, "waiting", text);
+  const last = await get<{ kind: string; at: number }>("SELECT kind, at FROM events WHERE rule_id = ? ORDER BY id DESC LIMIT 1", row.rule_id);
+  if (!(last?.kind === "waiting" && Number(last.at) >= Number(rule.nextDue) * 1000)) await logEvent(row.rule_id, "waiting", text);
   return true;
 }
 
@@ -72,7 +72,7 @@ export async function payIfDue(row: AllowanceRow): Promise<"paid" | "not-due" | 
   const rule = await getRule(row.rule_id);
   const now = BigInt(Math.floor(Date.now() / 1000));
   if (!rule.active || now >= rule.expiry) {
-    db().prepare("UPDATE allowances SET status = 'stopped' WHERE rule_id = ?").run(row.rule_id);
+    await run("UPDATE allowances SET status = 'stopped' WHERE rule_id = ?", row.rule_id);
     return "stopped";
   }
   if (now < rule.nextDue) return "not-due";
@@ -80,10 +80,10 @@ export async function payIfDue(row: AllowanceRow): Promise<"paid" | "not-due" | 
 
   const r = await asAgent(row, payCall(row.rule_id));
   if (r.ok) {
-    logEvent(row.rule_id, "paid", `${fmt(rule.amount, tokenByAddress(rule.token))} sent to ${row.label}`, r.tx);
+    await logEvent(row.rule_id, "paid", `${fmt(rule.amount, tokenByAddress(rule.token))} sent to ${row.label}`, r.tx);
     return "paid";
   }
-  logEvent(row.rule_id, "failed", `Payment did not go through: ${r.reason}`, r.tx);
+  await logEvent(row.rule_id, "failed", `Payment did not go through: ${r.reason}`, r.tx);
   return "failed";
 }
 
@@ -103,10 +103,29 @@ export async function tryToBreak(row: AllowanceRow, kind: "stranger" | "early") 
   const label = kind === "early" ? "Extra payment before the due date" : "Transfer to a stranger";
   const r = await asAgent(row, call);
   if (r.ok) {
-    logEvent(row.rule_id, "failed", `${label} WENT THROUGH. Stop this allowance.`, r.tx);
+    await logEvent(row.rule_id, "failed", `${label} WENT THROUGH. Stop this allowance.`, r.tx);
     return;
   }
   // An outage or an empty wallet is not proof that the limits work, so never report it as a block.
   const inconclusive = /^PENDING|fetch|network|time.?out|ECONN|HTTP|insufficient|balance|not found/i.test(r.reason ?? "");
-  logEvent(row.rule_id, inconclusive ? "failed" : "blocked", `${label}${inconclusive ? " could not be tested" : " refused"}: ${r.reason}`, r.tx);
+  await logEvent(row.rule_id, inconclusive ? "failed" : "blocked", `${label}${inconclusive ? " could not be tested" : " refused"}: ${r.reason}`, r.tx);
+}
+
+const RETRY_MS = 10 * 60_000;
+
+/** One pass of the agent over every active allowance. Used by the local loop and the hosted cron. */
+export async function runDuePayments() {
+  const rows = await all<AllowanceRow>("SELECT * FROM allowances WHERE status = 'active'");
+  const results: Record<number, string> = {};
+  for (const row of rows) {
+    // After a failed payment, wait before spending another fee on it.
+    const last = await get<{ kind: string; at: number }>("SELECT kind, at FROM events WHERE rule_id = ? ORDER BY id DESC LIMIT 1", row.rule_id);
+    if (last?.kind === "failed" && Date.now() - Number(last.at) < RETRY_MS) { results[row.rule_id] = "retry-later"; continue; }
+    try {
+      results[row.rule_id] = await payIfDue(row);
+    } catch (e) {
+      results[row.rule_id] = "error: " + (e instanceof Error ? e.message.split("\n")[0] : String(e));
+    }
+  }
+  return results;
 }

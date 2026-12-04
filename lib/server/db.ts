@@ -1,4 +1,5 @@
-import { DatabaseSync } from "node:sqlite";
+import { createClient } from "@libsql/client";
+import type { Client, InValue } from "@libsql/client";
 import { createCipheriv, createDecipheriv, randomBytes } from "node:crypto";
 import { mkdirSync } from "node:fs";
 import type { Hex } from "viem";
@@ -9,26 +10,37 @@ export type KeyRow = { public_key: string; agent: string; enc_key: string };
 export type AllowanceRow = { rule_id: number; agent: string; parent: string; label: string; session: string; status: "active" | "stopped" };
 export type EventRow = { id: number; rule_id: number; at: number; kind: "paid" | "blocked" | "failed" | "created" | "revoked" | "waiting"; text: string; tx: string | null };
 
-let conn: DatabaseSync | undefined;
-export function db() {
-  if (conn) return conn;
-  mkdirSync("data", { recursive: true });
-  conn = new DatabaseSync("data/tendly.db");
-  conn.exec(`
-    PRAGMA journal_mode = WAL;
-    PRAGMA busy_timeout = 5000;
-    CREATE TABLE IF NOT EXISTS agents (id TEXT PRIMARY KEY, parent TEXT, address TEXT);
-    CREATE TABLE IF NOT EXISTS passkeys (id TEXT PRIMARY KEY, public_key TEXT);
-    CREATE TABLE IF NOT EXISTS session_keys (public_key TEXT PRIMARY KEY, agent TEXT, enc_key TEXT);
-    CREATE TABLE IF NOT EXISTS allowances (rule_id INTEGER PRIMARY KEY, agent TEXT, parent TEXT, label TEXT, session TEXT, status TEXT);
-    CREATE TABLE IF NOT EXISTS events (id INTEGER PRIMARY KEY, rule_id INTEGER, at INTEGER, kind TEXT, text TEXT, tx TEXT);
-  `);
-  return conn;
+// Turso when TURSO_DATABASE_URL is set (hosting); otherwise the local file data/tendly.db.
+let ready: Promise<Client> | undefined;
+function db() {
+  return (ready ??= (async () => {
+    const url = process.env.TURSO_DATABASE_URL;
+    if (!url) mkdirSync("data", { recursive: true });
+    const c = createClient(url ? { url, authToken: process.env.TURSO_AUTH_TOKEN } : { url: "file:data/tendly.db" });
+    await c.batch([
+      "CREATE TABLE IF NOT EXISTS agents (id TEXT PRIMARY KEY, parent TEXT, address TEXT)",
+      "CREATE TABLE IF NOT EXISTS passkeys (id TEXT PRIMARY KEY, public_key TEXT)",
+      "CREATE TABLE IF NOT EXISTS session_keys (public_key TEXT PRIMARY KEY, agent TEXT, enc_key TEXT)",
+      "CREATE TABLE IF NOT EXISTS allowances (rule_id INTEGER PRIMARY KEY, agent TEXT, parent TEXT, label TEXT, session TEXT, status TEXT)",
+      "CREATE TABLE IF NOT EXISTS events (id INTEGER PRIMARY KEY, rule_id INTEGER, at INTEGER, kind TEXT, text TEXT, tx TEXT)",
+    ], "write");
+    return c;
+  })());
 }
 
-export function logEvent(ruleId: number, kind: EventRow["kind"], text: string, tx?: string) {
-  db().prepare("INSERT INTO events (rule_id, at, kind, text, tx) VALUES (?, ?, ?, ?, ?)").run(ruleId, Date.now(), kind, text, tx ?? null);
+/** Rows as plain objects. */
+export async function all<T>(sql: string, ...args: InValue[]): Promise<T[]> {
+  const r = await (await db()).execute({ sql, args });
+  return r.rows.map((row) => Object.fromEntries(r.columns.map((col, i) => [col, row[i]]))) as T[];
 }
+export const get = async <T>(sql: string, ...args: InValue[]) => (await all<T>(sql, ...args))[0] as T | undefined;
+export async function run(sql: string, ...args: InValue[]) {
+  const r = await (await db()).execute({ sql, args });
+  return { changes: r.rowsAffected };
+}
+
+export const logEvent = (ruleId: number, kind: EventRow["kind"], text: string, tx?: string) =>
+  run("INSERT INTO events (rule_id, at, kind, text, tx) VALUES (?, ?, ?, ?, ?)", ruleId, Date.now(), kind, text, tx ?? null);
 
 // Session keys are encrypted at rest (AES-256-GCM).
 function secret() {

@@ -50,8 +50,14 @@ Testnet notes:
 - The Self badge on testnet accepts mock passports only: Self app → Settings → Manage ID documents → Generate Mock Document.
 - cNGN has no testnet deployment, so "cNGN" and "naira" mean Mento's NGNm on Celo Sepolia.
 
+## Hosting
+
+- **Website and API:** Vercel. Set `NEXT_PUBLIC_TENDLY_ADDRESS`, `AGENT_KEY_SECRET` and `CRON_SECRET`.
+- **Database:** Turso (hosted SQLite), via `TURSO_DATABASE_URL` and `TURSO_AUTH_TOKEN`. Without them the app uses the local file `data/tendly.db`.
+- **Agent:** `/api/cron` runs one pass over every active allowance. The GitHub Actions workflow in `.github/workflows/agent.yml` calls it every 5 minutes. It needs the repository secrets `APP_URL` and `CRON_SECRET`. Locally, `npm run agent` runs the same pass every 30 seconds.
+
 ## Current limits
 
 - Payments use Mento's NGNm on testnet; there is no currency swap (FX) yet.
-- The agent's database is one local SQLite file. Session keys in it are encrypted with AES-256-GCM.
+- Session keys in the agent's database are encrypted with AES-256-GCM.
 - The contract has not been audited.

@@ -1,9 +1,9 @@
-import { db } from "./db.ts";
+import { get } from "./db.ts";
 import type { AgentRow } from "./db.ts";
 
 export function bearerAgent(req: Request) {
   const id = req.headers.get("authorization")?.replace(/^Bearer /, "") ?? "";
-  return db().prepare("SELECT * FROM agents WHERE id = ?").get(id) as AgentRow | undefined;
+  return get<AgentRow>("SELECT * FROM agents WHERE id = ?", id);
 }
 
 export function fail(e: unknown, status = 500) {
