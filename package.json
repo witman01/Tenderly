@@ -1,0 +1,35 @@
+{
+  "name": "tendly",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "next dev --turbopack -p 3333",
+    "build": "next build --turbopack",
+    "start": "next start -p 3333",
+    "lint": "eslint",
+    "setup": "node scripts/setup-env.mjs",
+    "agent": "node --env-file=.env.local scripts/agent.ts",
+    "deploy:contract": "npm --prefix contracts run build && node --env-file=.env.local scripts/deploy.mjs",
+    "test:contract": "npm --prefix contracts test"
+  },
+  "dependencies": {
+    "@altananetwork/sdk": "^1.2.0",
+    "@selfxyz/agent-sdk": "^0.3.1",
+    "next": "15.5.4",
+    "react": "19.1.0",
+    "react-dom": "19.1.0",
+    "viem": "^2.58.8"
+  },
+  "devDependencies": {
+    "@eslint/eslintrc": "^3",
+    "@tailwindcss/postcss": "^4",
+    "@types/node": "^24.19.4",
+    "@types/react": "^19",
+    "@types/react-dom": "^19",
+    "eslint": "^9",
+    "eslint-config-next": "15.5.4",
+    "tailwindcss": "^4",
+    "typescript": "^5"
+  }
+}

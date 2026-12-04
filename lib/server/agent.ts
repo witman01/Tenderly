@@ -1,0 +1,112 @@
+import { createClient, deserializeSession, signerFromPrivateKey } from "@altananetwork/sdk";
+import type { Call } from "@altananetwork/sdk";
+import { createPublicClient, encodeFunctionData, erc20Abi, formatUnits, http } from "viem";
+import { tendlyAbi } from "../abi.ts";
+import { APP_CODES, CHAIN, FEE_TOKENS, NETWORK, RPC_URL, TENDLY, tokenByAddress } from "../config.ts";
+import { db, decrypt, logEvent } from "./db.ts";
+import type { AllowanceRow, KeyRow } from "./db.ts";
+
+export const publicClient = createPublicClient({ chain: CHAIN, transport: http(RPC_URL) });
+const altana = createClient({ chains: [NETWORK], appCode: APP_CODES, agentIdentity: false });
+
+export function contract() {
+  if (!TENDLY) throw new Error("NEXT_PUBLIC_TENDLY_ADDRESS is not set. Run: npm run deploy:contract");
+  return TENDLY;
+}
+export const getRule = (id: number) =>
+  publicClient.readContract({ address: contract(), abi: tendlyAbi, functionName: "getRule", args: [BigInt(id)] });
+
+function loadSession(row: AllowanceRow) {
+  const stored = JSON.parse(row.session);
+  const key = db().prepare("SELECT * FROM session_keys WHERE public_key = ?").get(stored.publicKey) as KeyRow | undefined;
+  if (!key) throw new Error("Session key not found");
+  return deserializeSession(stored, signerFromPrivateKey(decrypt(key.enc_key)));
+}
+
+/** Runs a call with the session key. The limits are onchain; nothing is pre-checked here. */
+async function asAgent(row: AllowanceRow, call: Call): Promise<{ ok: boolean; tx?: string; reason?: string }> {
+  try {
+    const r = await altana.execute({ session: loadSession(row), calls: [call], feeToken: FEE_TOKENS });
+    return r.status === "CONFIRMED"
+      ? { ok: true, tx: r.transactionHash }
+      : { ok: false, tx: r.transactionHash, reason: `${r.status}${r.statusCode ? ` (code ${r.statusCode})` : ""}` };
+  } catch (e) {
+    return { ok: false, reason: (e instanceof Error ? e.message : String(e)).split("\n")[0].slice(0, 240) };
+  }
+}
+
+const payCall = (id: number): Call => ({
+  to: contract(),
+  data: encodeFunctionData({ abi: tendlyAbi, functionName: "pay", args: [BigInt(id)] }),
+});
+
+const fmt = (v: bigint, token: ReturnType<typeof tokenByAddress>) =>
+  token ? `${Number(formatUnits(v, token.decimals)).toLocaleString("en-US", { maximumFractionDigits: 2 })} ${token.symbol}` : String(v);
+
+/**
+ * Before spending a fee on a payment that cannot work, check the parent's wallet.
+ * Says so once per payment date, in plain words, instead of logging an error every retry.
+ */
+async function shortfall(row: AllowanceRow, rule: Awaited<ReturnType<typeof getRule>>) {
+  const read = (functionName: "balanceOf" | "allowance") =>
+    publicClient.readContract({
+      address: rule.token, abi: erc20Abi, functionName,
+      args: (functionName === "balanceOf" ? [rule.parent] : [rule.parent, contract()]) as never,
+    }) as Promise<bigint>;
+  const [balance, approved] = await Promise.all([read("balanceOf"), read("allowance")]);
+  const token = tokenByAddress(rule.token);
+  const text =
+    balance < rule.amount
+      ? `Waiting for money: ${row.label}'s allowance needs ${fmt(rule.amount, token)}, your wallet has ${fmt(balance, token)}. Add ${fmt(rule.amount - balance, token)} and the agent pays straight away.`
+      : approved < rule.amount
+        ? `Waiting: Tendly's spending approval for ${token?.symbol ?? "this token"} has run out. Stop this allowance and set it up again.`
+        : null;
+  if (!text) return false;
+  const last = db().prepare("SELECT kind, at FROM events WHERE rule_id = ? ORDER BY id DESC LIMIT 1").get(row.rule_id) as { kind: string; at: number } | undefined;
+  if (!(last?.kind === "waiting" && last.at >= Number(rule.nextDue) * 1000)) logEvent(row.rule_id, "waiting", text);
+  return true;
+}
+
+/** Pays one allowance if it is due. The contract refuses a second payment in the same period. */
+export async function payIfDue(row: AllowanceRow): Promise<"paid" | "not-due" | "stopped" | "failed" | "waiting"> {
+  const rule = await getRule(row.rule_id);
+  const now = BigInt(Math.floor(Date.now() / 1000));
+  if (!rule.active || now >= rule.expiry) {
+    db().prepare("UPDATE allowances SET status = 'stopped' WHERE rule_id = ?").run(row.rule_id);
+    return "stopped";
+  }
+  if (now < rule.nextDue) return "not-due";
+  if (await shortfall(row, rule)) return "waiting";
+
+  const r = await asAgent(row, payCall(row.rule_id));
+  if (r.ok) {
+    logEvent(row.rule_id, "paid", `${fmt(rule.amount, tokenByAddress(rule.token))} sent to ${row.label}`, r.tx);
+    return "paid";
+  }
+  logEvent(row.rule_id, "failed", `Payment did not go through: ${r.reason}`, r.tx);
+  return "failed";
+}
+
+/** Real attempts, made with the real session key, to step outside the parent's rule. */
+export async function tryToBreak(row: AllowanceRow, kind: "stranger" | "early") {
+  const rule = await getRule(row.rule_id);
+  if (kind === "early" && BigInt(Math.floor(Date.now() / 1000)) >= rule.nextDue)
+    throw new Error("A payment is due right now, so this would be a normal payment.");
+  const call: Call =
+    kind === "early"
+      ? payCall(row.rule_id)
+      : {
+          to: rule.token,
+          // smallest possible unit, so nothing meaningful moves even if a limit were wrong
+          data: encodeFunctionData({ abi: erc20Abi, functionName: "transfer", args: ["0x000000000000000000000000000000000000dEaD", 1n] }),
+        };
+  const label = kind === "early" ? "Extra payment before the due date" : "Transfer to a stranger";
+  const r = await asAgent(row, call);
+  if (r.ok) {
+    logEvent(row.rule_id, "failed", `${label} WENT THROUGH. Stop this allowance.`, r.tx);
+    return;
+  }
+  // An outage or an empty wallet is not proof that the limits work, so never report it as a block.
+  const inconclusive = /^PENDING|fetch|network|time.?out|ECONN|HTTP|insufficient|balance|not found/i.test(r.reason ?? "");
+  logEvent(row.rule_id, inconclusive ? "failed" : "blocked", `${label}${inconclusive ? " could not be tested" : " refused"}: ${r.reason}`, r.tx);
+}

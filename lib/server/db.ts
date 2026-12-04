@@ -1,0 +1,50 @@
+import { DatabaseSync } from "node:sqlite";
+import { createCipheriv, createDecipheriv, randomBytes } from "node:crypto";
+import { mkdirSync } from "node:fs";
+import type { Hex } from "viem";
+
+// An agent id is a random secret that only the parent's browser holds; it is the API credential.
+export type AgentRow = { id: string; parent: string; address: string };
+export type KeyRow = { public_key: string; agent: string; enc_key: string };
+export type AllowanceRow = { rule_id: number; agent: string; parent: string; label: string; session: string; status: "active" | "stopped" };
+export type EventRow = { id: number; rule_id: number; at: number; kind: "paid" | "blocked" | "failed" | "created" | "revoked" | "waiting"; text: string; tx: string | null };
+
+let conn: DatabaseSync | undefined;
+export function db() {
+  if (conn) return conn;
+  mkdirSync("data", { recursive: true });
+  conn = new DatabaseSync("data/tendly.db");
+  conn.exec(`
+    PRAGMA journal_mode = WAL;
+    PRAGMA busy_timeout = 5000;
+    CREATE TABLE IF NOT EXISTS agents (id TEXT PRIMARY KEY, parent TEXT, address TEXT);
+    CREATE TABLE IF NOT EXISTS passkeys (id TEXT PRIMARY KEY, public_key TEXT);
+    CREATE TABLE IF NOT EXISTS session_keys (public_key TEXT PRIMARY KEY, agent TEXT, enc_key TEXT);
+    CREATE TABLE IF NOT EXISTS allowances (rule_id INTEGER PRIMARY KEY, agent TEXT, parent TEXT, label TEXT, session TEXT, status TEXT);
+    CREATE TABLE IF NOT EXISTS events (id INTEGER PRIMARY KEY, rule_id INTEGER, at INTEGER, kind TEXT, text TEXT, tx TEXT);
+  `);
+  return conn;
+}
+
+export function logEvent(ruleId: number, kind: EventRow["kind"], text: string, tx?: string) {
+  db().prepare("INSERT INTO events (rule_id, at, kind, text, tx) VALUES (?, ?, ?, ?, ?)").run(ruleId, Date.now(), kind, text, tx ?? null);
+}
+
+// Session keys are encrypted at rest (AES-256-GCM).
+function secret() {
+  const s = process.env.AGENT_KEY_SECRET ?? "";
+  if (!/^[0-9a-f]{64}$/i.test(s)) throw new Error("AGENT_KEY_SECRET must be 64 hex characters. Run: npm run setup");
+  return Buffer.from(s, "hex");
+}
+export function encrypt(plain: string) {
+  const iv = randomBytes(12);
+  const c = createCipheriv("aes-256-gcm", secret(), iv);
+  const body = Buffer.concat([c.update(plain, "utf8"), c.final()]);
+  return Buffer.concat([iv, c.getAuthTag(), body]).toString("base64");
+}
+export function decrypt(enc: string) {
+  const b = Buffer.from(enc, "base64");
+  const d = createDecipheriv("aes-256-gcm", secret(), b.subarray(0, 12));
+  d.setAuthTag(b.subarray(12, 28));
+  return Buffer.concat([d.update(b.subarray(28)), d.final()]).toString("utf8") as Hex;
+}

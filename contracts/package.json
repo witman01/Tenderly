@@ -1,0 +1,13 @@
+{
+  "name": "tendly-contracts",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "hardhat build",
+    "test": "hardhat build && node --test test/*.test.ts"
+  },
+  "devDependencies": {
+    "hardhat": "^3.24.0",
+    "viem": "^2.58.8"
+  }
+}
