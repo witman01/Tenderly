@@ -12,7 +12,9 @@
     "agent": "node --env-file=.env.local scripts/agent.ts",
     "deploy:contract": "npm --prefix contracts run build && node --env-file=.env.local scripts/deploy.mjs",
     "test:contract": "npm --prefix contracts test",
-    "register:agent": "node --env-file=.env.local scripts/register-agent.mjs"
+    "register:agent": "node --env-file=.env.local scripts/register-agent.mjs",
+    "deploy:mainnet": "npm --prefix contracts run build && node --env-file=.env.local --env-file=.env.mainnet scripts/deploy.mjs .env.mainnet",
+    "register:mainnet": "node --env-file=.env.local --env-file=.env.mainnet scripts/register-agent.mjs .env.mainnet"
   },
   "dependencies": {
     "@altananetwork/sdk": "^1.2.0",

@@ -12,6 +12,12 @@ const abi = [
   { type: "event", name: "Registered", inputs: [{ name: "agentId", type: "uint256", indexed: true }, { name: "agentURI", type: "string", indexed: false }, { name: "owner", type: "address", indexed: true }] },
 ];
 
+const OUT = process.argv[2] || ".env.local"; // where the agent id is saved
+// A mainnet transaction without the hackathon's attribution code can never be credited later.
+if (IS_MAINNET && !process.env.NEXT_PUBLIC_CELO_CODE) {
+  console.error("Set NEXT_PUBLIC_CELO_CODE (your celo_... attribution code) before registering on mainnet.");
+  process.exit(1);
+}
 const account = privateKeyToAccount(process.env.DEPLOYER_PRIVATE_KEY); // the agent's wallet
 const pub = createPublicClient({ chain: CHAIN, transport: http(RPC_URL) });
 const wallet = createWalletClient({ account, chain: CHAIN, transport: http(RPC_URL) });
@@ -36,9 +42,9 @@ const event = parseEventLogs({ abi, eventName: "Registered", logs: receipt.logs 
 if (!event) throw new Error(`No Registered event in ${hash}`);
 const id = event.args.agentId.toString();
 
-let env = readFileSync(".env.local", "utf8");
+let env = readFileSync(OUT, "utf8");
 const set = (k, v) => { env = new RegExp(`^${k}=`, "m").test(env) ? env.replace(new RegExp(`^${k}=.*$`, "m"), `${k}=${v}`) : `${env.trimEnd()}\n${k}=${v}\n`; };
 set("NEXT_PUBLIC_AGENT_ID", id);
 set("NEXT_PUBLIC_AGENT_WALLET", account.address);
-writeFileSync(".env.local", env);
-console.log(`Registered agent #${id}\n  tx:      ${EXPLORER}/tx/${hash}\n  8004scan: ${page(id)}\n  agentURI: ${agentURI}\nSaved NEXT_PUBLIC_AGENT_ID and NEXT_PUBLIC_AGENT_WALLET to .env.local (add both to Vercel too).`);
+writeFileSync(OUT, env);
+console.log(`Registered agent #${id}\n  tx:      ${EXPLORER}/tx/${hash}\n  8004scan: ${page(id)}\n  agentURI: ${agentURI}\nSaved NEXT_PUBLIC_AGENT_ID and NEXT_PUBLIC_AGENT_WALLET to ${OUT} (add both to Vercel too).`);
