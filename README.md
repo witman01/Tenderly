@@ -50,6 +50,20 @@ Testnet notes:
 - The Self badge on testnet accepts mock passports only: Self app → Settings → Manage ID documents → Generate Mock Document.
 - cNGN has no testnet deployment, so "cNGN" and "naira" mean Mento's NGNm on Celo Sepolia.
 
+## Stablecoin corridor: pay in USD₮, the child gets naira (Textile FX)
+
+A parent who holds dollars still pays their child in naira:
+
+- **The agent converts on its own.** When a cNGN payment is due and the wallet is short of cNGN but holds USD₮, the agent asks Textile FX for a firm quote for exactly the missing cNGN, settles it from the parent's wallet in one transaction, then pays.
+- **The parent can convert by hand.** Top up → "Have USD₮? Convert it to cNGN", signed with the passkey.
+- **The agent's key stays bounded.** On mainnet, for a cNGN allowance, the key may also call Textile's settlement contracts (the reactor and the vault executor) and approve USD₮. Its USD₮ spending is capped per period at the allowance ÷ 1,000. Everything else stays as before: `pay()` only, a cNGN cap, fee caps and an expiry.
+- **Textile FX runs on Celo mainnet only.** It switches on when `NEXT_PUBLIC_NETWORK=mainnet` and `TEXTILE_API_KEY` is set (a partner key from app.textilecredit.com). Code: `lib/server/textile.ts`, `app/api/fx`.
+
+## Agent identity and attribution
+
+- **ERC-8004.** Tendly's agent is registered in the Celo Identity Registry from its own wallet: `npm run register:agent`. Its registration file is served at `/agent.json`. On testnet it is agent #1229 (https://8004scan.io/agents/celo-sepolia/1229).
+- **Attribution tags (ERC-8021).** Every transaction Tendly sends through Altana carries `altana,tendly`, plus the hackathon code from `NEXT_PUBLIC_CELO_CODE`. The ERC-8004 registration is tagged the same way.
+
 ## Hosting
 
 - **Website and API:** Vercel. Set `NEXT_PUBLIC_TENDLY_ADDRESS`, `AGENT_KEY_SECRET` and `CRON_SECRET`.
@@ -58,6 +72,7 @@ Testnet notes:
 
 ## Current limits
 
-- Payments use Mento's NGNm on testnet; there is no currency swap (FX) yet.
+- On testnet, payments use Mento's NGNm. Textile FX conversion works on mainnet only.
+- Altana does not tag the transaction that grants the agent's key; the allowance, payment, conversion and stop transactions are tagged.
 - Session keys in the agent's database are encrypted with AES-256-GCM.
 - The contract has not been audited.

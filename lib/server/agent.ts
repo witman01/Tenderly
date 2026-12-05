@@ -1,8 +1,10 @@
 import { createClient, deserializeSession, signerFromPrivateKey } from "@altananetwork/sdk";
 import type { Call } from "@altananetwork/sdk";
 import { createPublicClient, encodeFunctionData, erc20Abi, formatUnits, http } from "viem";
+import type { Address } from "viem";
 import { tendlyAbi } from "../abi.ts";
-import { APP_CODES, CHAIN, FEE_TOKENS, NETWORK, RPC_URL, TENDLY, tokenByAddress } from "../config.ts";
+import { APP_CODES, CHAIN, FEE_TOKENS, NETWORK, RPC_URL, TENDLY, TEXTILE, tokenByAddress } from "../config.ts";
+import { fxReady, quoteUsdtToCngn, reportSettlement, settlementCalls } from "./textile.ts";
 import { all, decrypt, get, logEvent, run } from "./db.ts";
 import type { AllowanceRow, KeyRow } from "./db.ts";
 
@@ -23,10 +25,10 @@ async function loadSession(row: AllowanceRow) {
   return deserializeSession(stored, signerFromPrivateKey(decrypt(key.enc_key)));
 }
 
-/** Runs a call with the session key. The limits are onchain; nothing is pre-checked here. */
-async function asAgent(row: AllowanceRow, call: Call): Promise<{ ok: boolean; tx?: string; reason?: string }> {
+/** Runs calls with the session key, in one transaction. The limits are onchain; nothing is pre-checked here. */
+async function asAgent(row: AllowanceRow, call: Call | Call[]): Promise<{ ok: boolean; tx?: string; reason?: string }> {
   try {
-    const r = await altana.execute({ session: await loadSession(row), calls: [call], feeToken: FEE_TOKENS });
+    const r = await altana.execute({ session: await loadSession(row), calls: Array.isArray(call) ? call : [call], feeToken: FEE_TOKENS });
     return r.status === "CONFIRMED"
       ? { ok: true, tx: r.transactionHash }
       : { ok: false, tx: r.transactionHash, reason: `${r.status}${r.statusCode ? ` (code ${r.statusCode})` : ""}` };
@@ -67,6 +69,33 @@ async function shortfall(row: AllowanceRow, rule: Awaited<ReturnType<typeof getR
   return true;
 }
 
+/**
+ * Stablecoin corridor: when a cNGN payment is due and the wallet is short of cNGN but holds USD₮,
+ * convert exactly the missing cNGN on Textile FX first. The session key may only call Textile's
+ * settlement contracts and approve USD₮, under a USD₮ cap set when the parent granted it.
+ */
+async function convertIfShort(row: AllowanceRow, rule: Awaited<ReturnType<typeof getRule>>) {
+  if (!fxReady() || !TEXTILE || rule.token.toLowerCase() !== TEXTILE.cngn.toLowerCase()) return false;
+  const bal = (token: Address) => publicClient.readContract({ address: token, abi: erc20Abi, functionName: "balanceOf", args: [rule.parent] });
+  const [cngn, usdt] = await Promise.all([bal(TEXTILE.cngn), bal(TEXTILE.usdt)]);
+  if (cngn >= rule.amount || usdt === 0n) return false;
+  const q = await quoteUsdtToCngn(rule.parent, rule.amount - cngn);
+  if (BigInt(q.takerPays) > usdt) return false; // not enough USD₮ either: the shortfall message explains
+  const expires = Number(q.expiresAt);
+  const expiresMs = Number.isFinite(expires) ? (expires < 1e12 ? expires * 1000 : expires) : Date.parse(String(q.expiresAt));
+  if (expiresMs && Date.now() > expiresMs - 5_000) return false; // too late to accept; next pass asks again
+  const r = await asAgent(row, await settlementCalls(rule.parent, q));
+  const usdtToken = tokenByAddress(TEXTILE.usdt), cngnToken = tokenByAddress(TEXTILE.cngn);
+  if (!r.ok) {
+    await logEvent(row.rule_id, "failed", `Textile FX conversion did not go through: ${r.reason}`, r.tx);
+    return false;
+  }
+  if (r.tx) await reportSettlement(q.rfqId, r.tx);
+  await logEvent(row.rule_id, "converted",
+    `Converted ${fmt(BigInt(q.takerPays), usdtToken)} to ${fmt(BigInt(q.buyAmount), cngnToken)} on Textile FX for ${row.label}'s allowance`, r.tx);
+  return true;
+}
+
 /** Pays one allowance if it is due. The contract refuses a second payment in the same period. */
 export async function payIfDue(row: AllowanceRow): Promise<"paid" | "not-due" | "stopped" | "failed" | "waiting"> {
   const rule = await getRule(row.rule_id);
@@ -76,6 +105,9 @@ export async function payIfDue(row: AllowanceRow): Promise<"paid" | "not-due" | 
     return "stopped";
   }
   if (now < rule.nextDue) return "not-due";
+  await convertIfShort(row, rule).catch(async (e) => {
+    await logEvent(row.rule_id, "failed", `Textile FX conversion did not go through: ${e instanceof Error ? e.message.split("\n")[0] : e}`);
+  });
   if (await shortfall(row, rule)) return "waiting";
 
   const r = await asAgent(row, payCall(row.rule_id));

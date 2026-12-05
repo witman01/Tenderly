@@ -1,9 +1,11 @@
 /* eslint-disable @next/next/no-img-element */
+import { AGENT_ID, AGENT_PAGE } from "@/lib/config";
 // Official marks, taken from each project's own website icon / logo files (public/brands/).
 const BRANDS = [
   { name: "Celo", file: "/brands/celo.png", role: "Network" },
   { name: "Self Agent ID", file: "/brands/self.png", role: "Optional adult proof" },
   { name: "Altana", file: "/brands/altana.svg", role: "Agent wallets · session keys", wordmark: true },
+  { name: "Textile FX", file: "/brands/textile.svg", role: "USD₮ → cNGN conversion" },
 ];
 
 function Brand({ name, file, role, wordmark }: (typeof BRANDS)[number]) {
@@ -32,6 +34,12 @@ export function BuiltWith() {
           {[...row, ...row].map((b, i) => <Brand key={i} {...b} />)}
         </div>
       </div>
+      {AGENT_PAGE && (
+        <a href={AGENT_PAGE} target="_blank" rel="noreferrer"
+          className="mt-5 inline-flex items-center gap-2 rounded-full border border-line px-3 py-1 text-xs font-semibold hover:border-ink">
+          <span className="h-2 w-2 rounded-full bg-lime" /> Tendly&apos;s agent is #{AGENT_ID} on ERC-8004 ↗
+        </a>
+      )}
     </div>
   );
 }

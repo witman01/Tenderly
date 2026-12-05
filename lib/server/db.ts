@@ -8,7 +8,7 @@ import type { Hex } from "viem";
 export type AgentRow = { id: string; parent: string; address: string };
 export type KeyRow = { public_key: string; agent: string; enc_key: string };
 export type AllowanceRow = { rule_id: number; agent: string; parent: string; label: string; session: string; status: "active" | "stopped" };
-export type EventRow = { id: number; rule_id: number; at: number; kind: "paid" | "blocked" | "failed" | "created" | "revoked" | "waiting"; text: string; tx: string | null };
+export type EventRow = { id: number; rule_id: number; at: number; kind: "paid" | "blocked" | "failed" | "created" | "revoked" | "waiting" | "converted"; text: string; tx: string | null };
 
 // Turso when TURSO_DATABASE_URL is set (hosting); otherwise the local file data/tendly.db.
 let ready: Promise<Client> | undefined;

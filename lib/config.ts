@@ -23,6 +23,7 @@ export const TOKENS: Token[] = IS_MAINNET
   ? [
       { symbol: "cNGN", address: "0xF6829D7393dAe24509eb1E52eE8e572e2E271a4f", decimals: 6, aliases: ["naira", "ngn"] },
       { symbol: "USDC", address: "0xcebA9300f2b948710d2653dD7B07f33A8B32118C", decimals: 6, aliases: ["dollars"] },
+      { symbol: "USDT", address: "0x48065fbBE25f71C9282ddf5e1cD6D6A887483D5e", decimals: 6, aliases: ["usd₮", "tether"] },
     ]
   : [
       { symbol: "NGNm", address: "0x3d5ae86F34E2a82771496D140daFAEf3789dF888", decimals: 18, aliases: ["cngn", "naira", "ngn"] },
@@ -36,3 +37,24 @@ export const tokenByAddress = (a: string) => TOKENS.find((t) => t.address.toLowe
 // Relay fees: stablecoin first, native CELO if the wallet holds no USDC.
 export const NATIVE: Address = "0x0000000000000000000000000000000000000000";
 export const FEE_TOKENS: Address[] = [USDC.address, NATIVE];
+
+// ERC-8004: Tendly's agent is listed in the chain's Identity Registry (the addresses Celo's docs and Altana's SDK use).
+export const AGENT_REGISTRY: Address = IS_MAINNET
+  ? "0x8004A169FB4a3325136EB29fA0ceB6D2e539a432"
+  : "0x8004A818BFB912233c491871b3d84c89A494BD9e";
+export const AGENT_ID = process.env.NEXT_PUBLIC_AGENT_ID || undefined;
+export const AGENT_WALLET = (process.env.NEXT_PUBLIC_AGENT_WALLET || undefined) as Address | undefined;
+export const AGENT_PAGE = AGENT_ID ? `https://8004scan.io/agents/${IS_MAINNET ? "celo" : "celo-sepolia"}/${AGENT_ID}` : undefined;
+export const SITE_URL = process.env.NEXT_PUBLIC_SITE_URL || "https://tendly-nine.vercel.app";
+
+// Textile FX: request-for-quote FX between USD₮ and local stablecoins, settled onchain in one transaction.
+// Celo mainnet only (fx-docs.textilecredit.com, address book); there is no Celo testnet deployment.
+export const TEXTILE = IS_MAINNET
+  ? {
+      api: "https://api.textilecredit.com/v2",
+      reactor: "0xa9AA0a64769cBed4d3B1Ceb4Df01CdE915C235b3" as Address, // UniswapX LimitOrderReactor (settlement)
+      vaultExecutor: "0x01b006d5c687bde182aa36F542f1f014144742e2" as Address, // used when a quote's spender names it
+      usdt: "0x48065fbBE25f71C9282ddf5e1cD6D6A887483D5e" as Address,
+      cngn: "0xF6829D7393dAe24509eb1E52eE8e572e2E271a4f" as Address,
+    }
+  : undefined;

@@ -4,7 +4,7 @@ import type { Call, PasskeyCredential, SpendPermission } from "@altananetwork/sd
 import { bytesToHex, createPublicClient, createWalletClient, custom, encodeFunctionData, erc20Abi, getAddress, http, parseEventLogs, parseUnits } from "viem";
 import type { Address, Hex } from "viem";
 import { FREQ, tendlyAbi } from "./abi.ts";
-import { APP_CODES, CHAIN, FEE_TOKENS, NATIVE, NETWORK, RPC_URL, TENDLY, TOKENS, USDC } from "./config.ts";
+import { APP_CODES, CHAIN, FEE_TOKENS, NATIVE, NETWORK, RPC_URL, TENDLY, TEXTILE, TOKENS, USDC } from "./config.ts";
 import type { Token } from "./config.ts";
 import { PERIOD, nextRun } from "./parse.ts";
 import type { AllowanceRule } from "./parse.ts";
@@ -13,6 +13,7 @@ const altana = createClient({ chains: [NETWORK], appCode: APP_CODES, agentIdenti
 export const chain = createPublicClient({ chain: CHAIN, transport: http(RPC_URL) });
 
 export type Parent = { address: Address; credential: PasskeyCredential };
+type SessionCalls = NonNullable<Parameters<typeof altana.grantSession>[0]["permissions"]["calls"]>;
 
 export async function createParent(): Promise<Parent> {
   const w = await altana.createPasskeyWallet({ name: `Tendly ${new Date().toLocaleDateString("en-GB")}` });
@@ -105,12 +106,20 @@ export async function grantKey(p: Parent, rule: AllowanceRule, expiry: number, k
     ...(paysInUsdc ? [] : [{ token: USDC.address, period: "day", limit: oneUsdc } as const]),
     { token: NATIVE, period: "day", limit: parseUnits("1", 18) },
   ];
+  const calls: { to: Address; signature?: string }[] = [{ to: tendly(), signature: "pay(uint256)" }];
+  // Corridor (mainnet): a cNGN allowance may be topped up from USD₮ on Textile FX. The key may then call
+  // Textile's settlement contracts and approve USD₮, capped per period at amount ÷ 1,000 USD₮ (cNGN and USD₮
+  // both have 6 decimals; at ~1,500 naira to the dollar that leaves a margin of about half).
+  if (TEXTILE && rule.token.address.toLowerCase() === TEXTILE.cngn.toLowerCase()) {
+    calls.push({ to: TEXTILE.reactor }, { to: TEXTILE.vaultExecutor }, { to: TEXTILE.usdt, signature: "approve(address,uint256)" });
+    spend.push({ token: TEXTILE.usdt, period, limit: amount / 1000n + 1n });
+  }
   const s = await altana.grantSession({
     wallet: { address: p.address },
     signer: signerFromPasskey(p.credential),
     // Public half only: the private key was made on the agent's server and stays there.
     sessionSigner: { type: "privateKey", ...key, signDigest: async () => { throw new Error("The session key lives with the agent"); } },
-    permissions: { calls: [{ to: tendly(), signature: "pay(uint256)" }], spend },
+    permissions: { calls: calls as SessionCalls, spend },
     expiry,
     register: false,
     feeToken: FEE_TOKENS,
@@ -178,3 +187,18 @@ export async function topUpFromBrowserWallet(to: Address, token: Token, amount: 
   return hash;
 }
 type EIP1193 = Parameters<typeof custom>[0];
+
+/** Textile FX (mainnet): converts the parent's USD₮ into exactly `cngn` cNGN, signed with their passkey. */
+export async function convertUsdtToCngn(p: Parent, agentId: string, cngn: string) {
+  if (!TEXTILE) throw new Error("Textile FX runs on Celo mainnet only.");
+  const post = async <T>(body: object): Promise<T> => {
+    const r = await fetch("/api/fx", { method: "POST", headers: { "content-type": "application/json", authorization: `Bearer ${agentId}` }, body: JSON.stringify(body) });
+    const j = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error(j.error ?? `Request failed (${r.status})`);
+    return j as T;
+  };
+  const q = await post<{ rfqId: string; pays: string; gets: string; calls: Call[] }>({ action: "quote", buyAmount: parseUnits(cngn, 6).toString() });
+  const tx = await send(p, q.calls);
+  await post({ action: "submit", rfqId: q.rfqId, tx }).catch(() => {});
+  return { tx, pays: BigInt(q.pays), gets: BigInt(q.gets) };
+}

@@ -7,10 +7,10 @@ import { Logo } from "@/components/Logo";
 import { ReceiptPrinter } from "@/components/ReceiptPrinter";
 import type { ReceiptData } from "@/components/ReceiptPrinter";
 import { FREQ_NAMES } from "@/lib/abi";
-import { CHAIN_NAME, EXPLORER, IS_MAINNET, TENDLY, TOKENS, tokenByAddress } from "@/lib/config";
+import { AGENT_ID, AGENT_PAGE, CHAIN_NAME, EXPLORER, IS_MAINNET, TENDLY, TOKENS, tokenByAddress } from "@/lib/config";
 import type { Token } from "@/lib/config";
 import {
-  balances, createParent, createRule, grantKey, isRunning, listRules, readRule, recoverParent, revokeKey, stopRule, topUpFromBrowserWallet,
+  balances, createParent, createRule, grantKey, isRunning, listRules, readRule, recoverParent, revokeKey, stopRule, topUpFromBrowserWallet, convertUsdtToCngn,
 } from "@/lib/parent";
 import type { Balance, OnchainRule, Parent } from "@/lib/parent";
 import { PERIOD, describeSchedule, formatAmount, nextRun, parseInstruction } from "@/lib/parse";
@@ -19,7 +19,7 @@ type Step = "wallet" | "fund" | "verify" | "instruct" | "confirm" | "live";
 type Agent = { id: string; address: Address };
 type ActivityEvent = {
   id: number; rule_id: number; label?: string; at: number; tx: string | null; text: string;
-  kind: "paid" | "blocked" | "failed" | "created" | "revoked" | "waiting";
+  kind: "paid" | "blocked" | "failed" | "created" | "revoked" | "waiting" | "converted";
 };
 type RuleEntry = { id: number; rule: OnchainRule };
 // `keyReady` is false when the rule is onchain but the agent's key is not granted yet.
@@ -70,6 +70,8 @@ export default function AppPage() {
   const [events, setEvents] = useState<ActivityEvent[]>([]);
   const [history, setHistory] = useState<"all" | "paid">("all");
   const [topUp, setTopUp] = useState(false);
+  const [fx, setFx] = useState(false); // Textile FX (mainnet, with an API key on the server)
+  useEffect(() => { fetch("/api/fx").then((r) => r.json()).then((j) => setFx(!!j.ready)).catch(() => {}); }, []);
   const [receipt, setReceipt] = useState<ReceiptData | null>(null);
   const [age, setAge] = useState("");
   const { parent, agent, adult, verified, live, lives = [] } = saved;
@@ -298,6 +300,10 @@ export default function AppPage() {
           <Logo />
           <div className="flex min-w-0 items-center gap-2">
             <span className="hidden rounded-full border border-accent/40 px-3 py-1 text-xs font-bold text-accent sm:inline">{CHAIN_NAME}</span>
+            {AGENT_PAGE && (
+              <a href={AGENT_PAGE} target="_blank" rel="noreferrer" title="Tendly's agent identity on ERC-8004"
+                className="hidden rounded-full border border-line px-3 py-1 text-xs font-bold hover:border-ink md:inline">Agent #{AGENT_ID}</a>
+            )}
             {address && (
               <a href={`${EXPLORER}/address/${address}`} target="_blank" rel="noreferrer"
                 className="truncate rounded-full border border-line bg-surface px-3 py-1 font-mono text-xs hover:border-accent">{short(address)}</a>
@@ -583,7 +589,7 @@ export default function AppPage() {
                     <li key={e.id} className="flex gap-3 rounded-2xl bg-bg p-3">
                       <span className={`mt-0.5 flex h-6 w-6 shrink-0 items-center justify-center rounded-full text-xs font-bold ${
                         e.kind === "paid" ? "bg-lime text-ink" : e.kind === "failed" ? "bg-rose text-white" : e.kind === "waiting" ? "bg-rose/15 text-rose" : "bg-raised text-ink"}`}>
-                        {{ paid: "✓", blocked: "✕", failed: "!", revoked: "■", created: "★", waiting: "…" }[e.kind]}
+                        {{ paid: "✓", blocked: "✕", failed: "!", revoked: "■", created: "★", waiting: "…", converted: "⇄" }[e.kind]}
                       </span>
                       <div className="min-w-0 text-sm">
                         <div className="font-medium break-words">{e.text}</div>
@@ -606,8 +612,9 @@ export default function AppPage() {
           <TopUp address={address} tokens={plan.length ? plan.map((p) => p.token) : TOKENS}
             suggest={plan.find((p) => p.short)} feesLow={feesLow}
             note={(() => { const p = plan.find((x) => x.short); return p?.short && `${nameOf(p.short.id)}'s next payment (${when(p.short.due * 1000)}) needs ${fmtAmount(p.short.add, p.token)} more. The agent pays as soon as it arrives.`; })()}
+            fx={fx && parent && agent ? { parent, agentId: agent.id } : undefined}
             onClose={() => setTopUp(false)}
-            onDone={() => balances(address).then(setFunds).catch(() => {})} />
+            onDone={() => { balances(address).then(setFunds).catch(() => {}); refresh().catch(() => {}); }} />
         )}
       </main>
 
@@ -645,9 +652,9 @@ const fmtAmount = (v: bigint, t: Token) => `${(+formatUnits(v, t.decimals)).toLo
 const fmtToken = (funds: Balance[] | null, t: Token) => (funds ? fmtAmount(funds.find((f) => f.symbol === t.symbol)?.amount ?? 0n, t) : `… ${t.symbol}`);
 
 /** Add money: copy the address, or send straight from a wallet the parent already has. */
-function TopUp({ address, tokens, suggest, note, feesLow, onClose, onDone }: {
+function TopUp({ address, tokens, suggest, note, feesLow, fx, onClose, onDone }: {
   address: Address; tokens: Token[]; suggest?: { token: Token; short?: { add: bigint } }; note?: string | false; feesLow?: boolean;
-  onClose: () => void; onDone: () => void;
+  fx?: { parent: Parent; agentId: string }; onClose: () => void; onDone: () => void;
 }) {
   const [token, setToken] = useState<Token>(suggest?.token ?? tokens[0]);
   const [amount, setAmount] = useState(suggest?.short ? String(Math.ceil(+formatUnits(suggest.short.add, suggest.token.decimals))) : "");
@@ -695,8 +702,38 @@ function TopUp({ address, tokens, suggest, note, feesLow, onClose, onDone }: {
             ✓ Sent. <a className="font-semibold text-accent hover:underline" href={`${EXPLORER}/tx/${state.tx}`} target="_blank" rel="noreferrer">View transaction</a>
           </p>
         )}
+        {fx && <Convert {...fx} suggest={suggest?.short && suggest.token.symbol === "cNGN" ? suggest.short.add : undefined} onDone={onDone} />}
         {!IS_MAINNET && <p className="mt-5 text-xs text-muted">Testnet: get free CELO from the <a className="underline" href={FAUCET} target="_blank" rel="noreferrer">Celo faucet</a>.</p>}
       </div>
+    </div>
+  );
+}
+
+/** Stablecoin corridor: pay in USD₮, the child still gets naira. Converted on Textile FX, signed with the passkey. */
+function Convert({ parent, agentId, suggest, onDone }: { parent: Parent; agentId: string; suggest?: bigint; onDone: () => void }) {
+  const [cngn, setCngn] = useState(suggest ? String(Math.ceil(+formatUnits(suggest, 6))) : "");
+  const [state, setState] = useState<{ busy?: boolean; error?: string; done?: { tx: string; pays: bigint; gets: bigint } }>({});
+  const go = async () => {
+    setState({ busy: true });
+    try { setState({ done: await convertUsdtToCngn(parent, agentId, cngn) }); onDone(); }
+    catch (e) { setState({ error: message(e) }); }
+  };
+  return (
+    <div className="mt-6 border-t border-line pt-6">
+      <p className="text-sm font-semibold">Have USD₮? Convert it to cNGN</p>
+      <p className="mt-1 text-xs text-muted">Priced by Textile FX market makers and settled onchain in one transaction. Your child still receives naira.</p>
+      <div className="mt-3 flex gap-2">
+        <input value={cngn} inputMode="decimal" placeholder="cNGN to receive" onChange={(e) => setCngn(e.target.value.replace(/[^\d.]/g, ""))}
+          className="min-w-0 flex-1 rounded-2xl border border-line bg-bg p-3 text-lg font-semibold outline-none placeholder:font-normal placeholder:text-sage focus:border-accent" />
+        <button disabled={state.busy || !(+cngn > 0)} onClick={go} className="btn-ghost shrink-0">{state.busy ? "Converting…" : "Convert"}</button>
+      </div>
+      {state.error && <p className="mt-3 text-sm break-words text-rose">{state.error}</p>}
+      {state.done && (
+        <p className="mt-3 text-sm">
+          ✓ Paid {(+formatUnits(state.done.pays, 6)).toLocaleString("en-US", { maximumFractionDigits: 2 })} USD₮, received {(+formatUnits(state.done.gets, 6)).toLocaleString("en-US")} cNGN.{" "}
+          <a className="font-semibold text-accent hover:underline" href={`${EXPLORER}/tx/${state.done.tx}`} target="_blank" rel="noreferrer">View transaction</a>
+        </p>
+      )}
     </div>
   );
 }

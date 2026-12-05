@@ -11,10 +11,12 @@
     "setup": "node scripts/setup-env.mjs",
     "agent": "node --env-file=.env.local scripts/agent.ts",
     "deploy:contract": "npm --prefix contracts run build && node --env-file=.env.local scripts/deploy.mjs",
-    "test:contract": "npm --prefix contracts test"
+    "test:contract": "npm --prefix contracts test",
+    "register:agent": "node --env-file=.env.local scripts/register-agent.mjs"
   },
   "dependencies": {
     "@altananetwork/sdk": "^1.2.0",
+    "@celo/attribution-tags": "^0.7.0",
     "@libsql/client": "^0.18.0",
     "@selfxyz/agent-sdk": "^0.3.1",
     "next": "15.5.29",
